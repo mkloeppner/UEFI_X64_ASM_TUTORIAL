@@ -3,7 +3,6 @@ bits 64
 
 section .text
 global efi_main
-
 ; ---------------------------------------------------------------------------
 ; EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 ; RCX = ImageHandle
@@ -14,9 +13,18 @@ efi_main:
     mov [SystemTable], rdx
     mov r15, rdx                   ; keep SystemTable
 
+    ; pass by reference
     ; Print initial prompt
-    lea rdx, [msg_prompt]
+    ; lea rdx, [msg_prompt]
+    ; call safe_print
+
+    ; pass by value (copy)
+    sub rsp, 8 ; reserve 8 bytes
+    mov rax, [msg_hi]; load massage hi into register ax 
+    mov [rsp], rax; write message hi into reserved bytes
+    mov rdx, rsp; move text into the second arguments register
     call safe_print
+    add rsp, 8
 
 .reset_buffer:
     lea rax, [string_buffer]
@@ -29,7 +37,7 @@ efi_main:
     mov rax, [rbx + 96]            ; BootServices
     mov rax, [rax + 80]            ; WaitForEvent
 
-    mov rcx, 1                     ; NumberOfEvents = 1
+    mov rcx, 1                     ; NumberOfEvents = 
     mov rdx, [r15 + 48]            ; ConIn
     mov rdx, [rdx + 16]            ; ConIn->WaitForKey (EFI_EVENT)
     lea r8,  [event_index]
@@ -103,7 +111,7 @@ efi_main:
 ; ---------------------------------------------------------------------------
 safe_print:
     mov rbx, [SystemTable]
-    mov rcx, [rbx + 64]            ; ConOut
+    mov rcx, [rbx + EFI_SYSTEM_TABLE.ConOut]            ; ConOut
     mov rax, [rcx + 8]             ; OutputString
     sub rsp, 32
     call rax
@@ -111,10 +119,23 @@ safe_print:
     ret
 
 section .data
+    struc EFI_SYSTEM_TABLE
+        .Hdr:      resb 24
+        .Vendor:   resq 1
+        .Revision: resd 1
+        resb 4              ; Manual padding to keep alignment
+        .ConInH:   resq 1
+        .ConIn:    resq 1
+        .ConOutH:  resq 1
+        .ConOut:   resq 1   ; This will automatically be at offset 64
+    endstruc
+
+
     msg_prompt dw __utf16__(`\r\nInput: \0`)
     msg_result dw __utf16__(`\r\nYou typed: \0`)
     msg_exit   dw __utf16__(`\r\nExiting to firmware...\r\n\0`)
     newline    dw __utf16__(`\r\n\0`)
+    msg_hi dw __utf16__(`Hi\0`)    ; The source data
 
 section .bss
     SystemTable   resq 1
