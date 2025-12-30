@@ -1,146 +1,104 @@
-default rel
 bits 64
+default rel
 
-section .text
+segment .text
 global efi_main
-; ---------------------------------------------------------------------------
-; EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
-; RCX = ImageHandle
-; RDX = SystemTable
-; ---------------------------------------------------------------------------
+
 efi_main:
-    sub rsp, 40                    ; shadow + align
-    mov [SystemTable], rdx
-    mov r15, rdx                   ; keep SystemTable
+    ; --- 1. SETUP STACK AND ALIGNMENT ---
+    ; UEFI calling convention: RCX = ImageHandle, RDX = SystemTable
+    push rbp
+    mov rbp, rsp
+    sub rsp, 64                 ; Shadow space + alignment
 
-    ; pass by reference
-    ; Print initial prompt
-    ; lea rdx, [msg_prompt]
-    ; call safe_print
+    mov [SystemTable], rdx      ; Save for safety
+    mov [ImageHandle], rcx
 
-    ; pass by value (copy)
-    sub rsp, 8 ; reserve 8 bytes
-    mov rax, [msg_hi]; load massage hi into register ax 
-    mov [rsp], rax; write message hi into reserved bytes
-    mov rdx, rsp; move text into the second arguments register
-    call safe_print
-    add rsp, 8
+    ; --- 2. GET BOOT SERVICES ---
+    ; SystemTable -> BootServices is at offset 96 (0x60)
+    mov r8, [rdx + 96]          ; R8 = BootServices pointer
+    mov [BootServices], r8
 
-.reset_buffer:
-    lea rax, [string_buffer]
-    mov [buf_ptr], rax
-    mov word [rax], 0
-
-.input_loop:
-    ; --- Wait for key (blocks, no CPU burn) ---
-    mov rbx, [SystemTable]
-    mov rax, [rbx + 96]            ; BootServices
-    mov rax, [rax + 80]            ; WaitForEvent
-
-    mov rcx, 1                     ; NumberOfEvents = 
-    mov rdx, [r15 + 48]            ; ConIn
-    mov rdx, [rdx + 16]            ; ConIn->WaitForKey (EFI_EVENT)
-    lea r8,  [event_index]
-    sub rsp, 32
-    call rax
-    add rsp, 32
-
-    ; --- Read key ---
-    mov word [input_key], 0
-    mov word [input_key + 2], 0
-
-    mov rcx, [r15 + 48]            ; ConIn
-    lea rdx, [input_key]
-    mov rax, [rcx + 8]             ; ReadKeyStroke
-    sub rsp, 32
-    call rax
-    add rsp, 32
-
+    ; --- 3. LOCATE GOP ---
+    ; LocateProtocol(ProtocolGUID, Registration, Interface)
+    ; LocateProtocol is at offset 320 (0x140) in BootServices
+    lea rcx, [gop_guid]         ; Arg 1: GUID
+    xor rdx, rdx                ; Arg 2: Registration (NULL)
+    lea r8, [gop_ptr]           ; Arg 3: Interface (Pointer to store address)
+    
+    mov rax, [BootServices]
+    call [rax + 320]            ; Call LocateProtocol
+    
     test rax, rax
-    jnz .input_loop                ; should not happen after WaitForEvent
+    jnz error_halt              ; If RAX != 0, it failed
 
-    movzx eax, word [input_key]        ; ScanCode
-    movzx ecx, word [input_key + 2]    ; UnicodeChar
+    ; --- 4. EXTRACT FRAMEBUFFER ---
+    mov rsi, [gop_ptr]          ; RSI = GOP Interface
+    mov rbx, [rsi + 24]         ; RBX = GOP->Mode
+    mov rdi, [rbx + 24]         ; RDI = Mode->FrameBufferBase
+    mov r12, [rbx + 12]         ; R12 = PixelsPerScanLine (Stride)
 
-    ; --- ESC exits (ScanCode 0x01 or ASCII 0x1B) ---
-    cmp ax, 0x17        ; SCAN_ESC (UEFI)
-    je .do_exit
-    cmp cx, 0x1B
-    je .do_exit
+    ; --- 5. VISUAL DEBUG: BLUE/RED STRIP ---
+    ; We fill the first 1000 pixels to make it very visible
+    mov rcx, 1000
+    mov eax, 0x00FF0000         ; Try Red/Blue (depends on BGR/RGB)
 
-    ; --- ENTER processes line ---
-    cmp cx, 0x0D
-    je .process_line
+.debug_pixel:
+    mov [rdi], eax              ; Write to framebuffer
+    add rdi, 4
+    dec rcx
+    jnz .debug_pixel
 
-    ; --- Printable characters only ---
-    cmp cx, 0x20
-    jb .input_loop
+    ; --- 6. DRAW THE 'A' ---
+    ; Reset RDI to the base (we moved it in the loop above)
+    mov rdi, [rbx + 24]
+    lea r9, [font_a]
+    mov r10, 0x00FFFFFF         ; White
 
-    ; Store UTF-16 char
-    mov rdi, [buf_ptr]
-    mov [rdi], cx
-    add qword [buf_ptr], 2
-    mov word [rdi + 2], 0
+    xor rbx, rbx                ; Y
+.row_loop:
+    mov al, [r9 + rbx]
+    mov rcx, 8                  ; X
+.col_loop:
+    dec rcx
+    bt ax, cx
+    jnc .skip_pixel
+    
+    ; Math: ( (Y+100) * Stride + (7-X+100) ) * 4
+    mov rax, rbx
+    add rax, 100                ; Y Offset
+    imul rax, r12
+    mov rdx, 7
+    sub rdx, rcx
+    add rdx, 100                ; X Offset
+    add rax, rdx
+    shl rax, 2
+    mov [rdi + rax], r10        ; Write Pixel
+.skip_pixel:
+    test rcx, rcx
+    jnz .col_loop
+    inc rbx
+    cmp rbx, 8
+    jl .row_loop
 
-    ; Echo char
-    lea rdx, [temp_char]
-    mov [rdx], cx
-    mov word [rdx + 2], 0
-    call safe_print
+.hang:
+    hlt
+    jmp .hang
 
-    jmp .input_loop
+error_halt:
+    ; Critical Failure - No GOP found
+    hlt
+    jmp error_halt
 
-.process_line:
-    lea rdx, [msg_result]
-    call safe_print
-    lea rdx, [string_buffer]
-    call safe_print
-    lea rdx, [newline]
-    call safe_print
-    jmp .reset_buffer
+segment .data
+align 16
+gop_guid: 
+    dd 0x9042a9de
+    dw 0x23dc, 0x4a38
+    db 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a
 
-.do_exit:
-    lea rdx, [msg_exit]
-    call safe_print
-    add rsp, 40
-    xor rax, rax                   ; EFI_SUCCESS
-    ret
-
-; ---------------------------------------------------------------------------
-; safe_print: prints UTF-16 string in RDX via ConOut->OutputString
-; ---------------------------------------------------------------------------
-safe_print:
-    mov rbx, [SystemTable]
-    mov rcx, [rbx + EFI_SYSTEM_TABLE.ConOut]            ; ConOut
-    mov rax, [rcx + 8]             ; OutputString
-    sub rsp, 32
-    call rax
-    add rsp, 32
-    ret
-
-section .data
-    struc EFI_SYSTEM_TABLE
-        .Hdr:      resb 24
-        .Vendor:   resq 1
-        .Revision: resd 1
-        resb 4              ; Manual padding to keep alignment
-        .ConInH:   resq 1
-        .ConIn:    resq 1
-        .ConOutH:  resq 1
-        .ConOut:   resq 1   ; This will automatically be at offset 64
-    endstruc
-
-
-    msg_prompt dw __utf16__(`\r\nInput: \0`)
-    msg_result dw __utf16__(`\r\nYou typed: \0`)
-    msg_exit   dw __utf16__(`\r\nExiting to firmware...\r\n\0`)
-    newline    dw __utf16__(`\r\n\0`)
-    msg_hi dw __utf16__(`Hi\0`)    ; The source data
-
-section .bss
-    SystemTable   resq 1
-    input_key    resw 2            ; EFI_INPUT_KEY (ScanCode, UnicodeChar)
-    buf_ptr      resq 1
-    temp_char    resw 2
-    string_buffer resw 256
-    event_index  resd 1
+SystemTable:  dq 0
+ImageHandle:  dq 0
+BootServices: dq 0
+gop_ptr:      dq 0
+font_a:       db 00011000b, 00111100b, 01100110b, 01100110b, 01111110b, 01100110b, 01100110b, 00000000b
